@@ -1503,7 +1503,7 @@ async function api(req, res, pathname) {
     res.write(`data: ${JSON.stringify({
       type: 'connected',
       activeSessions: [...bridge.activeSessions.values()],
-      // Diagnostic only until pending-gate replay ships; clients ignore unknown fields.
+      // Ops diagnostic for multi-device evidence; clients ignore unknown fields.
       pendingGates,
     })}\n\n`);
     sseClients.add(res);
