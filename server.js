@@ -1110,7 +1110,10 @@ class GrokBridge {
 
     if (method === '_x.ai/ask_user_question' || method === 'x.ai/ask_user_question') {
       console.log('[ask_user_question] params keys:', Object.keys(params || {}),
-        'questions:', Array.isArray(params.questions) ? params.questions.length : 0);
+        'questions:', Array.isArray(params.questions) ? params.questions.length : 0,
+        'sseClients:', sseClients.size,
+        'sessionId:', params.sessionId || null,
+        'requestId:', message.id);
       broadcast({ type: 'ask_user_question', request: message });
       return;
     }
@@ -1452,9 +1455,18 @@ async function api(req, res, pathname) {
     }));
     // Prefer low-latency flushes for live chat over Tailscale / mobile browsers.
     try { res.socket?.setNoDelay?.(true); } catch { /* ignore */ }
+    const pendingGates = [...bridge.serverRequests.values()].map((req) => ({
+      id: req.id,
+      method: req.method,
+      sessionId: req.params?.sessionId || req.params?.toolCall?.sessionId || null,
+    }));
+    console.log('[sse] connect clientsWas=', sseClients.size,
+      'pendingGates=', JSON.stringify(pendingGates));
     res.write(`data: ${JSON.stringify({
       type: 'connected',
       activeSessions: [...bridge.activeSessions.values()],
+      // Diagnostic only until pending-gate replay ships; clients ignore unknown fields.
+      pendingGates,
     })}\n\n`);
     sseClients.add(res);
     const heartbeat = setInterval(() => {
