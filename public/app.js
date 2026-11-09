@@ -1687,7 +1687,6 @@ if ($('#composer-form')) {
   }
 
   function newSession() {
-    const previousId = state.sessionId;
     state.sessionId = null;
     localStorage.removeItem('grok-webui-active-session');
     state.streamingNode = null;
@@ -1721,14 +1720,6 @@ if ($('#composer-form')) {
     restoreDraft();
     $('#message').focus();
     $('#sidebar').classList.remove('open');
-    if (previousId) {
-      request(`/api/sessions/${encodeURIComponent(previousId)}/unload`, {
-        method: 'POST',
-        body: '{}',
-      }).catch((error) => {
-        console.warn('unload session', error.message);
-      });
-    }
   }
 
   async function ensureSession() {

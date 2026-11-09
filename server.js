@@ -1375,7 +1375,8 @@ class GrokBridge {
         console.warn('set_model after create failed:', error.message);
       }
     }
-    await this.unloadLoadedSessions({ exceptId: sessionId, reason: 'switch' });
+    // Keep other loaded ACP sessions. Switch-close killed in-seat
+    // watchers/monitors. MCP lid is idle unload, logout, and shutdown.
     return result;
   }
 
@@ -1392,7 +1393,6 @@ class GrokBridge {
     this.loadedSessions.add(sessionId);
     this.touchActivity(sessionId);
     if (result?.models) this.modelsBySession.set(sessionId, result.models);
-    await this.unloadLoadedSessions({ exceptId: sessionId, reason: 'switch' });
     return result;
   }
 
