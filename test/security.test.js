@@ -372,7 +372,8 @@ test('session/close helper closes ACP tokens, skips in-flight, and falls back wh
   assert.match(server, /reason: 'shutdown'/);
   assert.match(server, /unloadMatch/);
   assert.match(server, /\/unload\$/);
-  assert.match(app, /\/unload/);
+  assert.doesNotMatch(server, /unloadLoadedSessions\(\{ exceptId: sessionId, reason: 'switch' \}\)/);
+  assert.doesNotMatch(app, /\/api\/sessions\/\$\{encodeURIComponent\(previousId\)\}\/unload/);
   assert.match(app, /session_unloaded/);
   assert.doesNotMatch(app, /session\/close/);
   assert.doesNotMatch(server, /sessionMatch && req\.method === 'DELETE'/);
