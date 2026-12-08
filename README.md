@@ -14,11 +14,14 @@ endorsed by xAI.
 - Multi-session chat history (reads `~/.grok/sessions`, continues via `session/load`)
 - Live streaming of assistant text, reasoning, tool calls, and plans
 - Slash-command picker (`/` autocomplete from Grok’s available commands)
-- File & image attachments (upload, drag-and-drop, paste)
+- File & image attachments (upload, drag-and-drop, paste). On grok ≥ 1.0.4, image `read_file` stays on the CLI (the WebUI omits ACP `fs.readTextFile`)
 - Download / preview of workspace files and generated images
 - Authenticated gallery for recent uploads and generated workspace files
 - Restrictive, Moderate, and YOLO permission presets with in-chat Allow / Deny requests
+- Ask / plan / permission prompts replay to a new browser or SSE reconnect; answering on one device dismisses the others
+- New chat ignores the previous session’s live stream; composer drafts do not leak onto the empty chat
 - Persistent follow-up queue with Queue or Interrupt & send controls
+- ACP sessions unload after 20 minutes idle, on logout, or on process shutdown. Switching chats does not unload
 - Persistent execution plans and low-latency live chat updates
 - Workspace folder picker (bounded to `WORKSPACE_ROOT`)
 - Model picker when the agent reports available models
@@ -116,6 +119,7 @@ npm test
 | `GROK_HOME` | `~/.grok` | Grok config / sessions |
 | `SESSION_HOURS` | `24` | Cookie lifetime |
 | `SESSION_IDLE_MS` | `1200000` (20 min) | Unload idle loaded ACP sessions (clamped 5–60 min). Switching chats does not unload. |
+| `GROK_ACP_READ_TEXT_FILE` | `auto` | `auto`: omit `fs.readTextFile` when grok ≥ 1.0.4 is verified. `delegate` keeps the UTF-8 allowlist. `withhold` always omits `readTextFile`. |
 | `WEBUI_USERNAME` | optional until setup | Login username |
 | `PASSWORD_SALT` / `PASSWORD_HASH` | set at setup | UI password hash |
 | `GROK_BIN` | `grok` | Path to Grok CLI |

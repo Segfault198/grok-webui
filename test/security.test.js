@@ -88,6 +88,27 @@ test('optimistic user messages survive history resync until disk catches up', ()
   assert.match(app, /const turnInFlight = state\.running \|\| state\.awaitingTurn/);
 });
 
+test('renderHistory reapplies optimistic users only while a turn is in flight', () => {
+  const start = app.indexOf('function renderHistory(');
+  const end = app.indexOf('\n  function ', start + 1);
+  assert.ok(start >= 0 && end > start);
+  const body = app.slice(start, end);
+  assert.match(
+    body,
+    /if \(state\.running \|\| state\.awaitingTurn\) \{\s*reapplyOptimisticUsers\(\);\s*\} else \{\s*state\.optimisticUsers = \[\];\s*\}/,
+  );
+  assert.equal((body.match(/reapplyOptimisticUsers\(/g) || []).length, 1);
+
+  const openStart = app.indexOf('async function openSession(');
+  const openEnd = app.indexOf('\n  function ', openStart + 1);
+  assert.ok(openStart >= 0 && openEnd > openStart);
+  const openBody = app.slice(openStart, openEnd);
+  const clearAt = openBody.indexOf('state.optimisticUsers = []');
+  const renderAt = openBody.indexOf('renderHistory(');
+  assert.ok(clearAt >= 0);
+  assert.ok(renderAt > clearAt);
+});
+
 test('chat messages render lightweight markdown into safe DOM (not raw pre-wrap only)', () => {
   assert.match(app, /function renderRichText/);
   assert.match(app, /function appendInlineMarkdown/);
@@ -260,6 +281,29 @@ test('gallery and real permission presets are wired through server and UI', () =
   assert.match(app, /function renderGallery/);
 });
 
+
+test('pending interactive gates are replayed to new SSE clients', () => {
+  assert.match(server, /function pendingGatePayload/);
+  assert.match(server, /function replayPendingGates/);
+  assert.match(server, /replayPendingGates\(res\)/);
+  // Same event types as live broadcast — UI already handles these.
+  assert.match(server, /type: 'ask_user_question'/);
+  assert.match(server, /type: 'permission_request'/);
+  assert.match(server, /type: 'exit_plan_mode'/);
+});
+
+test('resolved interactive gates are broadcast so peer UIs dismiss', () => {
+  assert.match(server, /broadcast\(\{ type: 'ask_user_resolved', requestId: pending\.id \}\)/);
+  assert.match(server, /broadcast\(\{ type: 'permission_resolved', requestId: pending\.id \}\)/);
+  assert.match(server, /broadcast\(\{ type: 'plan_approval_resolved', requestId: pending\.id \}\)/);
+  assert.match(app, /payload\.type === 'ask_user_resolved'/);
+  assert.match(app, /payload\.type === 'permission_resolved'/);
+  assert.match(app, /payload\.type === 'plan_approval_resolved'/);
+  assert.match(app, /hideAskUserModal\(\)/);
+  assert.match(app, /hidePlanApprovalModal\(\)/);
+  assert.match(app, /#approval-drawer'\)\.classList\.add\('hidden'\)/);
+});
+
 test('ask_user_question and exit_plan_mode are handled interactively', () => {
   assert.match(server, /askUserQuestion:\s*true/);
   assert.match(server, /_x\.ai\/ask_user_question/);
@@ -353,6 +397,76 @@ test('cancel is exposed for in-flight turns', () => {
   assert.match(server, /session\/cancel/);
   assert.match(app, /\/cancel/);
   assert.match(html, /id="interrupt"/);
+});
+
+function isolateFunction(source, name) {
+  const start = source.indexOf(`function ${name}(`);
+  assert.notEqual(start, -1, `${name} missing`);
+  const open = source.indexOf('{', start);
+  let depth = 0;
+  for (let i = open; i < source.length; i += 1) {
+    if (source[i] === '{') depth += 1;
+    else if (source[i] === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return new Function(`${source.slice(start, i + 1)}\nreturn ${name};`)();
+      }
+    }
+  }
+  assert.fail(`${name} unterminated`);
+}
+
+test('new chat ignores foreign session streams but keeps background activity', () => {
+  const shouldApply = isolateFunction(app, 'shouldApplySessionEvent');
+  // Fail closed when New chat has no current session.
+  assert.equal(shouldApply(null, 'sess-a'), false);
+  assert.equal(shouldApply(undefined, 'sess-a'), false);
+  assert.equal(shouldApply('sess-a', 'sess-b'), false);
+  // Same session, and unscoped events (no session id), still apply.
+  assert.equal(shouldApply('sess-a', 'sess-a'), true);
+  assert.equal(shouldApply(null, null), true);
+  assert.equal(shouldApply(null, ''), true);
+  assert.equal(shouldApply('sess-a', undefined), true);
+
+  assert.match(app, /if \(!shouldApplySessionEvent\(state\.sessionId, sessionId\)\)/);
+  assert.doesNotMatch(app, /if \(sessionId && state\.sessionId && sessionId !== state\.sessionId\)/);
+
+  const handler = app.slice(app.indexOf('function handleGrokEvent'));
+  const foreign = handler.slice(
+    handler.indexOf('shouldApplySessionEvent'),
+    handler.indexOf('// Live session/update stream'),
+  );
+  assert.match(foreign, /_x\.ai\/queue\/changed/);
+  assert.match(foreign, /runningPromptId/);
+  assert.match(foreign, /activeSessionIds\.add\(sessionId\)/);
+  assert.match(foreign, /_x\.ai\/session\/prompt_complete/);
+  assert.match(foreign, /turn_completed/);
+  assert.match(foreign, /activeSessionIds\.delete\(sessionId\)/);
+  assert.match(foreign, /return;/);
+
+  const fresh = app.slice(app.indexOf('function newSession()'), app.indexOf('async function ensureSession'));
+  assert.match(fresh, /state\.awaitingTurn = false/);
+  assert.match(fresh, /stopResyncLoop\(\)/);
+  assert.match(fresh, /clearCatchupTimers\(\)/);
+  assert.match(fresh, /state\.streamingNode = null/);
+  assert.match(fresh, /state\.streamingMessageId = null/);
+  assert.doesNotMatch(fresh, /\/cancel|session\/cancel/);
+  const clearedAt = fresh.indexOf('state.sessionId = null');
+  const stoppedAt = fresh.indexOf('setRunning(false)');
+  assert.ok(clearedAt !== -1 && stoppedAt !== -1 && clearedAt < stoppedAt);
+
+  // In-flight disk pulls must not render onto New chat or a switched session.
+  assert.match(app, /const pinnedSessionId = state\.sessionId/);
+  assert.equal(
+    (app.match(/if \(state\.sessionId !== pinnedSessionId\) return;/g) || []).length,
+    2,
+  );
+
+  // Top-level prompt events already require equality, so a null current session skips them.
+  assert.match(app, /payload\.type === 'prompt_started' && payload\.sessionId === state\.sessionId/);
+  assert.match(app, /payload\.type === 'prompt_finished' && payload\.sessionId === state\.sessionId/);
+  assert.match(app, /payload\.type === 'prompt_error' && payload\.sessionId === state\.sessionId/);
+  assert.match(app, /payload\.type === 'prompt_cancelled' && payload\.sessionId === state\.sessionId/);
 });
 
 function loadSessionCloseHelpers() {
@@ -604,4 +718,40 @@ test('initialize fs capabilities come from the helper, handlers stay delegated-o
   assert.doesNotMatch(blocks, /type:\s*'image'/);
   assert.match(server, /HISTORY_IMAGE_DATA_CHARS = 180_000/);
   assert.match(server, /askUserQuestion:\s*true/);
+});
+
+test('send from New chat drops grok-webui-draft:new before the session id changes', () => {
+  assert.match(app, /function clearNewDraft/);
+  assert.match(app, /localStorage\.removeItem\('grok-webui-draft:new'\)/);
+  const send = app.slice(app.indexOf('async function sendMessage'), app.indexOf('function markTurnComplete'));
+  const clearNewAt = send.indexOf('clearNewDraft()');
+  const ensureAt = send.indexOf('await ensureSession()');
+  const clearDraftAt = send.lastIndexOf('clearDraft()');
+  assert.ok(clearNewAt !== -1 && ensureAt !== -1 && clearNewAt < ensureAt,
+    'clearNewDraft must run before ensureSession so :new is not orphaned');
+  assert.ok(clearDraftAt !== -1 && ensureAt < clearDraftAt,
+    'clearDraft still runs after send once the real session id is known');
+});
+
+test('openSession clears the composer before restoring a session draft', () => {
+  const open = app.slice(app.indexOf('async function openSession'), app.indexOf('function newSession'));
+  const clearAt = open.indexOf("$('#message').value = ''");
+  const restoreAt = open.indexOf('restoreDraft()');
+  assert.ok(clearAt !== -1 && restoreAt !== -1 && clearAt < restoreAt,
+    'a session with no draft must not keep the previous composer text');
+  // Unfinished New chat still restores draft:new after clearing the textarea.
+  const fresh = app.slice(app.indexOf('function newSession()'), app.indexOf('async function ensureSession'));
+  assert.match(fresh, /\$\('#message'\)\.value = ''/);
+  assert.match(fresh, /restoreDraft\(\)/);
+  assert.ok(fresh.indexOf("$('#message').value = ''") < fresh.indexOf('restoreDraft()'));
+});
+
+test('queue-while-running staging clears the composer draft', () => {
+  const start = app.indexOf("$('#composer-form').addEventListener('submit'");
+  assert.notEqual(start, -1, 'composer submit handler missing');
+  const submit = app.slice(start, app.indexOf("$('#queue-later')", start));
+  const running = submit.slice(submit.indexOf('if (state.running)'), submit.indexOf('sendMessage(text)'));
+  assert.match(running, /state\.stagedMessage/);
+  assert.match(running, /input\.value = ''/);
+  assert.match(running, /clearDraft\(\)/);
 });
