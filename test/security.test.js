@@ -726,7 +726,9 @@ test('initialize fs capabilities come from the helper, handlers stay delegated-o
   const initAt = startBody.indexOf("rawRequest('initialize'");
   assert.ok(probeAt >= 0 && probeAt < spawnAt && spawnAt < initAt);
 
-  assert.match(server, /spawnSync\(grokBin, \['--version'\]/);
+  // Version probe is async (execFile) so agent starts never block the event loop.
+  assert.match(server, /execFile\(grokBin, \[\'--version'\]/);
+  assert.doesNotMatch(server, /spawnSync/);
   assert.match(server, /timeout:\s*5000/);
   // Exit restart calls start() again, so the probe runs on the new binary.
   assert.match(server, /this\.ready = this\.start\(\)/);

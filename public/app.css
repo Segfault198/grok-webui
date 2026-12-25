@@ -933,3 +933,6 @@ select {
   .empty-state { padding-top: 15px; }
   .workspace-picker { margin-top: 15px; }
 }
+
+/* Hidden effort controls: author display rules would otherwise override the hidden attribute. */
+select[hidden], .prefs-field[hidden] { display: none !important; }

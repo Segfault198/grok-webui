@@ -7,7 +7,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const os = require('node:os');
 const readline = require('node:readline');
-const { spawn, spawnSync } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
 
 const PROJECT_ROOT = __dirname;
 const PUBLIC_ROOT = path.join(PROJECT_ROOT, 'public');
@@ -48,6 +48,53 @@ const loginAttempts = new Map();
 const sseClients = new Set();
 
 fs.mkdirSync(UPLOAD_ROOT, { recursive: true });
+
+// Uploaded files live in data/uploads/<uuid>/ and were never cleaned up.
+function parseUploadRetentionMs(raw, { defaultMs = 7 * 24 * 60 * 60 * 1000 } = {}) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return defaultMs;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return defaultMs;
+  return n;
+}
+
+const UPLOAD_RETENTION_MS = parseUploadRetentionMs(process.env.UPLOAD_RETENTION_MS);
+const UPLOAD_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+
+/** Remove upload entries whose newest mtime is older than retentionMs. Returns removed paths. */
+async function pruneUploads({ root = UPLOAD_ROOT, retentionMs = UPLOAD_RETENTION_MS, now = Date.now() } = {}) {
+  const removed = [];
+  let entries;
+  try { entries = await fsp.readdir(root, { withFileTypes: true }); }
+  catch { return removed; }
+  for (const entry of entries) {
+    const full = path.join(root, entry.name);
+    try {
+      let newest = (await fsp.stat(full)).mtimeMs;
+      if (entry.isDirectory()) {
+        for (const child of await fsp.readdir(full)) {
+          try { newest = Math.max(newest, (await fsp.stat(path.join(full, child))).mtimeMs); } catch { /* raced */ }
+        }
+      }
+      if (now - newest >= retentionMs) {
+        await fsp.rm(full, { recursive: true, force: true });
+        removed.push(full);
+      }
+    } catch { /* raced with another prune or upload */ }
+  }
+  return removed;
+}
+
+function startUploadPruner() {
+  const run = () => pruneUploads()
+    .then((removed) => {
+      if (removed.length) console.log(`[uploads] pruned ${removed.length} expired upload(s)`);
+    })
+    .catch((error) => console.warn('upload prune failed:', error.message));
+  run();
+  const timer = setInterval(run, UPLOAD_PRUNE_INTERVAL_MS);
+  if (typeof timer.unref === 'function') timer.unref();
+  return timer;
+}
 
 function sessionKey(token) {
   return crypto.createHash('sha256').update(String(token)).digest('hex');
@@ -176,10 +223,18 @@ function rateLimitLogin(req) {
   return attempts;
 }
 
+function decodeCookieValue(value) {
+  // Malformed percent-escapes (e.g. "%E0%A4%A") throw URIError; treat them as missing.
+  try { return decodeURIComponent(value); }
+  catch { return null; }
+}
+
 function parseCookies(req) {
   return Object.fromEntries((req.headers.cookie || '').split(';').map((part) => {
     const index = part.indexOf('=');
-    return index < 0 ? ['', ''] : [part.slice(0, index).trim(), decodeURIComponent(part.slice(index + 1))];
+    if (index < 0) return ['', ''];
+    const value = decodeCookieValue(part.slice(index + 1));
+    return value === null ? ['', ''] : [part.slice(0, index).trim(), value];
   }).filter(([key]) => key));
 }
 
@@ -1246,25 +1301,48 @@ function acpFsCapabilities(versionText, { verified = false, override = process.e
   return { readTextFile: true, writeTextFile: true };
 }
 
-function probeGrokVersion(grokBin) {
-  let text = '';
-  let exitOk = false;
-  try {
-    const result = spawnSync(grokBin, ['--version'], {
-      encoding: 'utf8',
-      timeout: 5000,
-      input: '',
-    });
-    text = `${result?.stdout || ''}${result?.stderr || ''}`;
-    exitOk = Boolean(result) && !result.error && result.status === 0;
-  } catch {
-    text = '';
-    exitOk = false;
+// Async, non-blocking `--version` probe. Results are cached per binary path and
+// invalidated when the binary's size/mtime changes, so agent restarts never block
+// the event loop (previously a synchronous probe, up to 5s) while upgrades are still picked up.
+const grokVersionCache = new Map(); // grokBin -> { key, promise }
+
+async function grokBinaryKey(grokBin) {
+  const candidates = path.isAbsolute(grokBin) || grokBin.includes(path.sep)
+    ? [grokBin]
+    : String(process.env.PATH || '').split(path.delimiter).filter(Boolean).map((dir) => path.join(dir, grokBin));
+  for (const candidate of candidates) {
+    try {
+      const stat = await fsp.stat(candidate);
+      if (stat.isFile()) return `${candidate}:${stat.size}:${stat.mtimeMs}`;
+    } catch { /* try next PATH entry */ }
   }
-  const triple = parseGrokVersionTriple(text);
-  // Non-zero, timeout, missing binary, or no dotted triple stays unverified
-  // even if the banner text looks like a new enough grok.
-  return { text, triple, verified: exitOk && Boolean(triple) };
+  return null;
+}
+
+function runGrokVersionProbe(grokBin) {
+  return new Promise((resolve) => {
+    execFile(grokBin, ['--version'], { encoding: 'utf8', timeout: 5000 }, (error, stdout, stderr) => {
+      const text = `${stdout || ''}${stderr || ''}`;
+      const exitOk = !error;
+      const triple = parseGrokVersionTriple(text);
+      // Non-zero, timeout, missing binary, or no dotted triple stays unverified
+      // even if the banner text looks like a new enough grok.
+      resolve({ text, triple, verified: exitOk && Boolean(triple) });
+    });
+  });
+}
+
+async function probeGrokVersion(grokBin) {
+  const key = await grokBinaryKey(grokBin);
+  const cached = grokVersionCache.get(grokBin);
+  if (key && cached && cached.key === key) return cached.promise;
+  const promise = runGrokVersionProbe(grokBin);
+  if (key) grokVersionCache.set(grokBin, { key, promise });
+  else grokVersionCache.delete(grokBin);
+  const result = await promise;
+  // Never cache failures (missing binary, timeout) so a later start can recover.
+  if (!result.verified && grokVersionCache.get(grokBin)?.promise === promise) grokVersionCache.delete(grokBin);
+  return result;
 }
 class GrokBridge {
   constructor() {
@@ -1285,9 +1363,11 @@ class GrokBridge {
 
   start() {
     return new Promise((resolve, reject) => {
+      void (async () => {
       const grokBin = process.env.GROK_BIN || 'grok';
-      // Re-probed on every start, including the exit-handler restart below.
-      const probed = probeGrokVersion(grokBin);
+      // Probed on every start, including the exit-handler restart below (cached per
+      // unchanged binary). Awaited before spawn so capabilities are known at initialize.
+      const probed = await probeGrokVersion(grokBin);
       const fsCapabilities = acpFsCapabilities(probed.text, { verified: probed.verified });
       const readTextFileSent = fsCapabilities.readTextFile === true;
       console.log(
@@ -1361,6 +1441,7 @@ class GrokBridge {
         this.agentCapabilities = result?.agentCapabilities || {};
         resolve(result);
       }, reject);
+      })().catch(reject);
     });
   }
 
@@ -1728,6 +1809,7 @@ function startSessionIdleWatcher() {
 }
 
 startSessionIdleWatcher();
+startUploadPruner();
 
 function serveStatic(req, res, pathname) {
   const relative = pathname === '/' ? 'index.html' : pathname.slice(1);
@@ -2078,6 +2160,7 @@ async function api(req, res, pathname) {
     });
   }
 
+  // Retained for ops/API callers; the UI no longer calls this endpoint.
   const unloadMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/unload$/);
   if (unloadMatch && req.method === 'POST') {
     const sessionId = safeSessionId(decodeURIComponent(unloadMatch[1]));
@@ -2352,6 +2435,9 @@ async function amtFetchTools() {
   return Array.isArray(data.tools) ? data.tools : [];
 }
 
+// Static assets the login page needs before authentication (login.html links these).
+const PRELOGIN_STATIC = new Set(['/login.html', '/app.css', '/app.js', '/viewport.js', '/favicon.svg']);
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host || `${HOST}:${PORT}`}`);
@@ -2359,8 +2445,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname.startsWith('/api/')) return await api(req, res, url.pathname);
     if (!authenticated(req)
       && url.pathname !== '/login.html'
-      && url.pathname !== '/app.css'
-      && url.pathname !== '/app.js') {
+      && !PRELOGIN_STATIC.has(url.pathname)) {
       res.writeHead(302, secureHeaders({ Location: '/login.html' }));
       return res.end();
     }

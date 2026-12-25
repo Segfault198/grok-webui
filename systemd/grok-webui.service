@@ -14,7 +14,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=__WORKSPACE_ROOT__ %h/.grok %h/.cache
+ReadWritePaths=__WORKSPACE_ROOT__ __PROJECT_ROOT__ %h/.grok %h/.cache
 
 [Install]
 WantedBy=default.target

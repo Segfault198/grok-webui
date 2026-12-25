@@ -2434,7 +2434,8 @@ if ($('#composer-form')) {
       });
       window.addEventListener('pageshow', () => {
         if (state.sessionId) resyncSession({ force: true, full: true });
-        connectEvents();
+        // Keep a healthy stream; only reconnect when it is missing or closed.
+        if (!state.eventSource || state.eventSource.readyState === EventSource.CLOSED) connectEvents();
       });
       window.addEventListener('online', () => {
         setConnected(true);

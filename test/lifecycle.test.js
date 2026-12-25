@@ -313,3 +313,136 @@ test('client guards fast chat switching and builds absolute path links from /api
   const finished = app.slice(app.indexOf("payload.type === 'prompt_finished'"), app.indexOf("payload.type === 'prompt_error'"));
   assert.match(finished, /flushMessageQueue\(\)/);
 });
+
+// ---- Low audit items ----
+const fsp = require('node:fs/promises');
+const { execFile } = require('node:child_process');
+
+test('parseCookies ignores malformed percent-escapes instead of throwing', () => {
+  const body = slice('function decodeCookieValue', '\nfunction authenticated');
+  const { parseCookies } = new Function(`${body}; return { parseCookies };`)();
+  assert.doesNotThrow(() => parseCookies({ headers: { cookie: 'grok_webui_session=%E0%A4%A' } }));
+  assert.deepEqual(parseCookies({ headers: { cookie: 'grok_webui_session=%E0%A4%A' } }), {});
+  assert.deepEqual(
+    parseCookies({ headers: { cookie: 'bad=%ZZ; grok_webui_session=abc%20123; theme=dark; novalue' } }),
+    { grok_webui_session: 'abc 123', theme: 'dark' },
+  );
+  assert.deepEqual(parseCookies({ headers: {} }), {});
+});
+
+test('pre-login static allowlist serves login.html assets viewport.js and favicon.svg', () => {
+  const m = server.match(/const PRELOGIN_STATIC = new Set\(\[([^\]]*)\]\)/);
+  assert.ok(m, 'PRELOGIN_STATIC set missing');
+  const allowed = new Set([...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]));
+  const loginHtml = fs.readFileSync(path.join(root, 'public/login.html'), 'utf8');
+  for (const asset of ['/viewport.js', '/favicon.svg', '/login.html', '/app.css', '/app.js']) {
+    assert.equal(allowed.has(asset), true, `${asset} should be allowed before login`);
+  }
+  for (const ref of [...loginHtml.matchAll(/(?:src|href)="(\/[^"?]*)/g)].map((x) => x[1])) {
+    assert.equal(allowed.has(ref), true, `login.html references ${ref}, which must be pre-login allowed`);
+  }
+  assert.equal(allowed.has('/index.html'), false);
+  assert.match(server, /&& !PRELOGIN_STATIC\.has\(url\.pathname\)\) \{/);
+});
+
+test('upload pruning removes only entries older than the retention window', async () => {
+  const body = slice('function parseUploadRetentionMs', '\nfunction startUploadPruner');
+  const { parseUploadRetentionMs, pruneUploads } = new Function('fsp', 'path', `${body}; return { parseUploadRetentionMs, pruneUploads };`)(fsp, path);
+  const day = 24 * 60 * 60 * 1000;
+  assert.equal(parseUploadRetentionMs(undefined), 7 * day);
+  assert.equal(parseUploadRetentionMs(''), 7 * day);
+  assert.equal(parseUploadRetentionMs('nope'), 7 * day);
+  assert.equal(parseUploadRetentionMs('-5'), 7 * day);
+  assert.equal(parseUploadRetentionMs(String(day)), day);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-webui-uploads-'));
+  try {
+    const now = Date.now();
+    const old = new Date(now - 8 * day);
+    const recent = new Date(now - 1 * day);
+    const mk = (id, file, when) => {
+      fs.mkdirSync(path.join(dir, id));
+      fs.writeFileSync(path.join(dir, id, file), 'x');
+      fs.utimesSync(path.join(dir, id, file), when, when);
+      fs.utimesSync(path.join(dir, id), when, when);
+    };
+    mk('old-upload', 'a.txt', old);
+    mk('fresh-upload', 'b.txt', recent);
+    // Old folder whose file was touched recently must be kept.
+    mk('touched-upload', 'c.txt', recent);
+    fs.utimesSync(path.join(dir, 'touched-upload'), old, old);
+    fs.writeFileSync(path.join(dir, 'loose.txt'), 'x');
+    fs.utimesSync(path.join(dir, 'loose.txt'), old, old);
+
+    const removed = await pruneUploads({ root: dir, retentionMs: 7 * day, now });
+    assert.deepEqual(removed.map((p) => path.basename(p)).sort(), ['loose.txt', 'old-upload']);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['fresh-upload', 'touched-upload']);
+    assert.deepEqual(await pruneUploads({ root: path.join(dir, 'missing'), retentionMs: 7 * day, now }), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  assert.match(server, /startUploadPruner\(\);/);
+  assert.match(server, /UPLOAD_RETENTION_MS = parseUploadRetentionMs\(process\.env\.UPLOAD_RETENTION_MS\)/);
+});
+
+test('probeGrokVersion is async, non-blocking, and cached per unchanged binary', async () => {
+  const body = slice('const GROK_IMAGE_READ_MIN_VERSION', '\nclass GrokBridge');
+  const load = () => new Function('fsp', 'path', 'execFile', 'process',
+    `${body}; return { probeGrokVersion, grokVersionCache };`)(fsp, path, execFile, process);
+  const { probeGrokVersion } = load();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-webui-probe-'));
+  const bin = path.join(dir, 'grok');
+  const counter = path.join(dir, 'calls');
+  const writeBin = (version) => {
+    fs.writeFileSync(bin, `#!/bin/sh\necho x >> "${counter}"\necho "grok ${version} (abc) [stable]"\n`, { mode: 0o755 });
+  };
+  const calls = () => (fs.existsSync(counter) ? fs.readFileSync(counter, 'utf8').trim().split('\n').filter(Boolean).length : 0);
+  try {
+    writeBin('1.0.52');
+    const first = probeGrokVersion(bin);
+    assert.equal(typeof first.then, 'function', 'probe must return a promise');
+    const a = await first;
+    assert.deepEqual(a.triple, [1, 0, 52]);
+    assert.equal(a.verified, true);
+    const b = await probeGrokVersion(bin);
+    assert.deepEqual(b, a);
+    assert.equal(calls(), 1, 'second probe of an unchanged binary should hit the cache');
+
+    // Concurrent probes share work only after caching; at minimum results agree.
+    const [c, d] = await Promise.all([probeGrokVersion(bin), probeGrokVersion(bin)]);
+    assert.deepEqual(c.triple, [1, 0, 52]);
+    assert.deepEqual(d.triple, [1, 0, 52]);
+    assert.equal(calls(), 1);
+
+    // Replacing the binary invalidates the cache.
+    writeBin('1.0.60');
+    const future = new Date(Date.now() + 10_000);
+    fs.utimesSync(bin, future, future);
+    const e = await probeGrokVersion(bin);
+    assert.deepEqual(e.triple, [1, 0, 60]);
+    assert.equal(calls(), 2);
+
+    // Failures are not cached.
+    const missing = path.join(dir, 'does-not-exist');
+    const f = await probeGrokVersion(missing);
+    assert.equal(f.verified, false);
+    writeBin('1.0.61');
+    fs.renameSync(bin, missing);
+    const g = await probeGrokVersion(missing);
+    assert.equal(g.verified, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('low UI items: effort controls hidden, pageshow reconnects only a closed stream, unload endpoint retained for ops', () => {
+  const html = fs.readFileSync(path.join(root, 'public/index.html'), 'utf8');
+  assert.match(html, /<select id="effort"[^>]*\shidden/);
+  assert.match(html, /<label class="prefs-field" hidden>\s*<span>Default effort<\/span>/);
+  const pageshow = app.slice(app.indexOf("window.addEventListener('pageshow'"), app.indexOf("window.addEventListener('online'"));
+  assert.match(pageshow, /if \(!state\.eventSource \|\| state\.eventSource\.readyState === EventSource\.CLOSED\) connectEvents\(\);/);
+  assert.match(server, /Retained for ops\/API callers/);
+  assert.match(server, /unloadMatch/);
+  const unit = fs.readFileSync(path.join(root, 'systemd/grok-webui.service'), 'utf8');
+  assert.match(unit, /^ReadWritePaths=.*__PROJECT_ROOT__(?!\/)/m);
+});
