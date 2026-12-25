@@ -139,6 +139,7 @@ function shouldApplySessionEvent(currentId, eventSessionId) {
 }
 
 if ($('#composer-form')) {
+  let openSessionSeq = 0;
   const state = {
     sessionId: null,
     cwd: null,
@@ -857,7 +858,28 @@ if ($('#composer-form')) {
 
   const IMAGE_MARKDOWN = /!\[([^\]]*)\]\((?:<([^>]+)>|([^\s)]+))(?:\s+["'][^"']*["'])?\)/g;
   // Absolute paths under workspace or ~/.grok (agent artifacts / generated media)
-  const ABS_PATH = /(\/(?:home\/eric\/workspace|home\/eric\/\.grok)\/[^\s`'"<>]+)/g;
+  // Absolute paths under the workspace root or grok home. Rebuilt from /api/session
+  // (workspaceRoot, grokHome) so links work outside /home/eric.
+  let ABS_PATH = buildAbsPathPattern(['/home/eric/workspace', '/home/eric/.grok']);
+
+  function escapeRegExp(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function buildAbsPathPattern(roots) {
+    const parts = [...new Set((roots || [])
+      .filter((root) => typeof root === 'string' && root.trim())
+      .map((root) => root.trim().replace(/\/+$/, ''))
+      .filter((root) => root.startsWith('/') && root.length > 1))]
+      .map((root) => escapeRegExp(root.slice(1)));
+    if (!parts.length) return /(?!)/g; // match nothing until roots are known
+    return new RegExp(`(/(?:${parts.join('|')})/[^\\s\`'"<>]+)`, 'g');
+  }
+
+  function setAbsPathRoots(workspaceRoot, grokHome) {
+    const roots = [workspaceRoot, grokHome].filter(Boolean);
+    if (roots.length) ABS_PATH = buildAbsPathPattern(roots);
+  }
   const REL_IMAGE_PATH = /(?<![\w/])((?:\.\.?\/)?(?:[\w.-]+\/)*[\w.-]+\.(?:png|jpe?g|gif|webp|avif|svg))\b/gi;
   const CODE_FENCE = /```([\w+-]*)\n([\s\S]*?)```/g;
   const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|svg)$/i;
@@ -1548,6 +1570,7 @@ if ($('#composer-form')) {
         noteHistoryMeta(fullResult);
         pruneOptimisticUsers(fullMessages);
         renderHistory(fullMessages, fullTools);
+        flushMessageQueue();
       }
       if (Array.isArray(result.commands) && result.commands.length) state.commands = result.commands;
     } catch (error) {
@@ -1627,6 +1650,9 @@ if ($('#composer-form')) {
   }
 
   async function openSession(id) {
+    // Monotonic token: a slower response for an earlier chat (or one overtaken by
+    // New chat) must not overwrite the chat the user switched to.
+    const openToken = ++openSessionSeq;
     try {
       resetPlan();
       // Bounded history only — long media-tool sessions are multi-MB with 800+ tools.
@@ -1634,6 +1660,7 @@ if ($('#composer-form')) {
         messages: historyPageSize(),
         tools: historyToolLimit(),
       }));
+      if (openToken !== openSessionSeq) return;
       const session = result.session || {};
       state.sessionId = session.id || id;
       renderMessageQueue();
@@ -1674,19 +1701,22 @@ if ($('#composer-form')) {
       // Load into agent for continued conversation (async; history already painted)
       request(`/api/sessions/${encodeURIComponent(id)}/load`, {
         method: 'POST',
-        body: JSON.stringify({ cwd: state.cwd }),
+        body: JSON.stringify({ cwd: state.cwd, permissionMode: (state.prefs || loadPrefs()).permissionMode }),
       }).then((loaded) => {
+        if (openToken !== openSessionSeq) return;
         if (loaded.models) applyModels(loaded.models);
       }).catch((error) => {
         // Session may already be loaded or transient
         console.warn('load session', error.message);
       });
     } catch (error) {
+      if (openToken !== openSessionSeq) return;
       toast(error.message, 'error');
     }
   }
 
   function newSession() {
+    openSessionSeq += 1;
     state.sessionId = null;
     localStorage.removeItem('grok-webui-active-session');
     state.streamingNode = null;
@@ -2178,6 +2208,7 @@ if ($('#composer-form')) {
         setRunning(false);
         state.awaitingTurn = false;
         stopResyncLoop();
+        flushMessageQueue();
         const usage = payload.result?._meta?.usage || payload.result?.usage;
         noteTokenUsage(usage);
         notifyTurnComplete('Grok finished');
@@ -2357,6 +2388,7 @@ if ($('#composer-form')) {
         request('/api/session'),
         request('/api/workspaces'),
       ]);
+      setAbsPathRoots(session?.workspaceRoot, session?.grokHome);
       const select = $('#workspace-select');
       for (const workspace of workspaces.workspaces) {
         const option = document.createElement('option');
