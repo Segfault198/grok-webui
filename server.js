@@ -7,7 +7,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const os = require('node:os');
 const readline = require('node:readline');
-const { spawn, spawnSync } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
 
 const PROJECT_ROOT = __dirname;
 const PUBLIC_ROOT = path.join(PROJECT_ROOT, 'public');
@@ -48,6 +48,53 @@ const loginAttempts = new Map();
 const sseClients = new Set();
 
 fs.mkdirSync(UPLOAD_ROOT, { recursive: true });
+
+// Uploaded files live in data/uploads/<uuid>/ and were never cleaned up.
+function parseUploadRetentionMs(raw, { defaultMs = 7 * 24 * 60 * 60 * 1000 } = {}) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return defaultMs;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return defaultMs;
+  return n;
+}
+
+const UPLOAD_RETENTION_MS = parseUploadRetentionMs(process.env.UPLOAD_RETENTION_MS);
+const UPLOAD_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+
+/** Remove upload entries whose newest mtime is older than retentionMs. Returns removed paths. */
+async function pruneUploads({ root = UPLOAD_ROOT, retentionMs = UPLOAD_RETENTION_MS, now = Date.now() } = {}) {
+  const removed = [];
+  let entries;
+  try { entries = await fsp.readdir(root, { withFileTypes: true }); }
+  catch { return removed; }
+  for (const entry of entries) {
+    const full = path.join(root, entry.name);
+    try {
+      let newest = (await fsp.stat(full)).mtimeMs;
+      if (entry.isDirectory()) {
+        for (const child of await fsp.readdir(full)) {
+          try { newest = Math.max(newest, (await fsp.stat(path.join(full, child))).mtimeMs); } catch { /* raced */ }
+        }
+      }
+      if (now - newest >= retentionMs) {
+        await fsp.rm(full, { recursive: true, force: true });
+        removed.push(full);
+      }
+    } catch { /* raced with another prune or upload */ }
+  }
+  return removed;
+}
+
+function startUploadPruner() {
+  const run = () => pruneUploads()
+    .then((removed) => {
+      if (removed.length) console.log(`[uploads] pruned ${removed.length} expired upload(s)`);
+    })
+    .catch((error) => console.warn('upload prune failed:', error.message));
+  run();
+  const timer = setInterval(run, UPLOAD_PRUNE_INTERVAL_MS);
+  if (typeof timer.unref === 'function') timer.unref();
+  return timer;
+}
 
 function sessionKey(token) {
   return crypto.createHash('sha256').update(String(token)).digest('hex');
@@ -176,10 +223,18 @@ function rateLimitLogin(req) {
   return attempts;
 }
 
+function decodeCookieValue(value) {
+  // Malformed percent-escapes (e.g. "%E0%A4%A") throw URIError; treat them as missing.
+  try { return decodeURIComponent(value); }
+  catch { return null; }
+}
+
 function parseCookies(req) {
   return Object.fromEntries((req.headers.cookie || '').split(';').map((part) => {
     const index = part.indexOf('=');
-    return index < 0 ? ['', ''] : [part.slice(0, index).trim(), decodeURIComponent(part.slice(index + 1))];
+    if (index < 0) return ['', ''];
+    const value = decodeCookieValue(part.slice(index + 1));
+    return value === null ? ['', ''] : [part.slice(0, index).trim(), value];
   }).filter(([key]) => key));
 }
 
@@ -305,6 +360,17 @@ const GALLERY_TYPES = new Map([
 
 function normalizePermissionMode(value) {
   return ['restrictive', 'moderate', 'yolo'].includes(value) ? value : 'moderate';
+}
+
+function isPermissionMode(value) {
+  return ['restrictive', 'moderate', 'yolo'].includes(value);
+}
+
+/** Apply a permission preset only when the caller sent a valid one; never downgrade on omission. */
+function applyPermissionMode(target, sessionId, value) {
+  if (!sessionId || !isPermissionMode(value)) return false;
+  target.permissionModes.set(sessionId, value);
+  return true;
 }
 
 function galleryFiles(cwd) {
@@ -753,7 +819,55 @@ function toolContentBits(content) {
   return bits.filter(Boolean);
 }
 
+// Parsed history cache keyed by file path + query options, validated by (size, mtimeMs).
+// The UI polls history every ~2s during a turn; unchanged files skip the full read/parse.
+const HISTORY_CACHE_MAX_ENTRIES = 12;
+const historyCache = new Map(); // key -> { size, mtimeMs, value }
+const historyCacheStats = { hits: 0, misses: 0 };
+
+function historyCacheKey(updatesPath, options = {}) {
+  return JSON.stringify([
+    updatesPath,
+    Boolean(options.lite),
+    options.maxMessages ?? null,
+    options.maxTools ?? null,
+    options.before ?? null,
+    options.includeRawInput ?? null,
+  ].map(String));
+}
+
 function coalesceHistory(sessionDir, options = {}) {
+  const updatesPath = path.join(sessionDir, 'updates.jsonl');
+  let stat = null;
+  try { stat = fs.statSync(updatesPath); } catch { stat = null; }
+  if (!stat) return coalesceHistoryUncached(sessionDir, options);
+  const key = historyCacheKey(updatesPath, options);
+  const cached = historyCache.get(key);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+    historyCacheStats.hits += 1;
+    // Refresh LRU position.
+    historyCache.delete(key);
+    historyCache.set(key, cached);
+    return structuredClone(cached.value);
+  }
+  historyCacheStats.misses += 1;
+  const value = coalesceHistoryUncached(sessionDir, options);
+  // Re-stat: if the file changed while we parsed, don't cache a torn read.
+  let after = null;
+  try { after = fs.statSync(updatesPath); } catch { after = null; }
+  if (after && after.size === stat.size && after.mtimeMs === stat.mtimeMs) {
+    historyCache.delete(key);
+    historyCache.set(key, { size: stat.size, mtimeMs: stat.mtimeMs, value: structuredClone(value) });
+    while (historyCache.size > HISTORY_CACHE_MAX_ENTRIES) {
+      historyCache.delete(historyCache.keys().next().value);
+    }
+  } else {
+    historyCache.delete(key);
+  }
+  return value;
+}
+
+function coalesceHistoryUncached(sessionDir, options = {}) {
   const updatesPath = path.join(sessionDir, 'updates.jsonl');
   if (!fs.existsSync(updatesPath)) {
     return {
@@ -961,13 +1075,36 @@ function dropLoadedSessionMaps(target, sessionId) {
   target.loadedSessions?.delete(sessionId);
   target.availableCommands?.delete(sessionId);
   target.modelsBySession?.delete(sessionId);
-  target.permissionModes?.delete(sessionId);
+  // permissionModes is intentionally kept: it is the user's preset for this chat and
+  // must survive idle/LRU unload so a later reload does not fall back to moderate.
   target.lastActivityAt?.delete(sessionId);
+  target.inFlightTools?.delete(sessionId);
+  purgeSessionGates(target, sessionId);
 }
 
-async function closeOrDropSession(target, sessionId, { requestClose } = {}) {
+async function awaitSessionClose(target, sessionId) {
+  const pending = target?.closingSessions?.get(sessionId);
+  if (!pending) return;
+  try { await pending; } catch { /* the closer reports its own outcome */ }
+}
+
+async function closeOrDropSession(target, sessionId, options = {}) {
   if (!sessionId) return { skipped: true, reason: 'missing_id' };
-  if (target.activeSessions?.has(sessionId)) return { skipped: true, reason: 'in_flight' };
+  const closing = target.closingSessions;
+  const existing = closing?.get(sessionId);
+  if (existing) return existing;
+  const run = performCloseOrDrop(target, sessionId, options);
+  if (!closing) return run;
+  closing.set(sessionId, run);
+  try {
+    return await run;
+  } finally {
+    if (closing.get(sessionId) === run) closing.delete(sessionId);
+  }
+}
+
+async function performCloseOrDrop(target, sessionId, { requestClose } = {}) {
+  if (sessionIsBusy(target, sessionId)) return { skipped: true, reason: 'in_flight' };
   if (!target.loadedSessions?.has(sessionId)) {
     dropLoadedSessionMaps(target, sessionId);
     return { skipped: true, reason: 'not_loaded' };
@@ -983,6 +1120,13 @@ async function closeOrDropSession(target, sessionId, { requestClose } = {}) {
         target.sessionCloseUnsupported = true;
       }
     }
+  }
+  // Work may have started while session/close was in flight; never wipe it.
+  if (sessionIsBusy(target, sessionId)) {
+    // The agent already released it: forget "loaded" so the next use reloads via session/load,
+    // but keep tool, gate, and activity state for the work that is still running.
+    if (closed) target.loadedSessions?.delete(sessionId);
+    return { skipped: true, reason: 'in_flight', closed };
   }
   dropLoadedSessionMaps(target, sessionId);
   return {
@@ -1005,18 +1149,123 @@ function parseSessionIdleMs(raw, {
 function idleUnloadCandidates(target, { idleMs, now = Date.now() } = {}) {
   const ids = [];
   const loaded = target.loadedSessions || new Set();
-  const active = target.activeSessions || new Map();
   const lastActivityAt = target.lastActivityAt || new Map();
   for (const id of loaded) {
-    if (active.has(id)) continue;
+    if (sessionIsBusy(target, id)) continue;
+    if (target.closingSessions?.has(id)) continue;
     const at = lastActivityAt.get(id) || 0;
     if (now - at >= idleMs) ids.push(id);
   }
   return ids;
 }
 
+function gateSessionId(message) {
+  const params = message?.params || {};
+  return params.sessionId || params.toolCall?.sessionId || null;
+}
+
+function hasPendingGate(target, sessionId) {
+  if (!sessionId || !target?.serverRequests) return false;
+  for (const message of target.serverRequests.values()) {
+    if (gateSessionId(message) === sessionId) return true;
+  }
+  return false;
+}
+
+function hasInFlightTools(target, sessionId) {
+  const tools = target?.inFlightTools?.get(sessionId);
+  return Boolean(tools && tools.size);
+}
+
+/** A session is busy while a prompt runs, a tool call is unfinished, or a gate awaits the user. */
+function sessionIsBusy(target, sessionId) {
+  return Boolean(target?.activeSessions?.has(sessionId))
+    || hasInFlightTools(target, sessionId)
+    || hasPendingGate(target, sessionId);
+}
+
+const TOOL_DONE_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled', 'error']);
+const TOOL_OPEN_STATUSES = new Set(['in_progress', 'pending', 'running']);
+
+/** Track unfinished tool_call / tool_call_update entries per session. */
+function noteToolUpdate(target, sessionId, update) {
+  const type = update?.sessionUpdate;
+  if (!sessionId || (type !== 'tool_call' && type !== 'tool_call_update')) return;
+  const id = update.toolCallId || update.tool_call_id;
+  if (!id) return;
+  if (!target.inFlightTools) target.inFlightTools = new Map();
+  const status = String(update.status || '').toLowerCase();
+  let set = target.inFlightTools.get(sessionId);
+  if (TOOL_DONE_STATUSES.has(status)) {
+    if (set) {
+      set.delete(id);
+      if (!set.size) target.inFlightTools.delete(sessionId);
+    }
+    return;
+  }
+  // A new tool_call with no status is pending; a status-less update only keeps existing state.
+  const open = TOOL_OPEN_STATUSES.has(status) || (!status && type === 'tool_call');
+  if (!open) return;
+  if (!set) {
+    set = new Set();
+    target.inFlightTools.set(sessionId, set);
+  }
+  set.add(id);
+}
+
+/** Agent exited: every pending gate belongs to the dead process. Returns them for dismissal. */
+function takeDeadAgentGates(target) {
+  const dead = [...(target?.serverRequests?.values() || [])];
+  target?.serverRequests?.clear();
+  return dead;
+}
+
+function purgeSessionGates(target, sessionId) {
+  if (!target?.serverRequests || !sessionId) return [];
+  const removed = [];
+  for (const [key, message] of target.serverRequests) {
+    if (gateSessionId(message) === sessionId) {
+      target.serverRequests.delete(key);
+      removed.push(message);
+    }
+  }
+  return removed;
+}
+
+function parseMaxLoadedIdleSessions(raw, { defaultMax = 4, min = 1, max = 20 } = {}) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return defaultMax;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return defaultMax;
+  return Math.min(max, Math.max(min, Math.floor(n)));
+}
+
+/**
+ * Oldest truly idle loaded sessions to evict so the count of truly idle loaded
+ * sessions stays <= maxIdle. Never returns busy sessions or exceptId (focused chat).
+ */
+function lruIdleEvictionCandidates(target, { maxIdle = 4, exceptId = null } = {}) {
+  const loaded = [...(target.loadedSessions || [])];
+  const idle = loaded.filter((id) => !sessionIsBusy(target, id) && !target.closingSessions?.has(id));
+  if (idle.length <= maxIdle) return [];
+  const last = target.lastActivityAt || new Map();
+  const order = new Map(idle.map((id, index) => [id, index]));
+  idle.sort((a, b) => ((last.get(a) || 0) - (last.get(b) || 0)) || (order.get(a) - order.get(b)));
+  const victims = [];
+  let remaining = idle.length;
+  for (const id of idle) {
+    if (remaining <= maxIdle) break;
+    if (id === exceptId) continue;
+    victims.push(id);
+    remaining -= 1;
+  }
+  return victims;
+}
+
 const SESSION_IDLE_MS = parseSessionIdleMs(process.env.SESSION_IDLE_MS);
 const SESSION_IDLE_CHECK_MS = Math.min(60_000, Math.max(15_000, Math.floor(SESSION_IDLE_MS / 4)));
+// Cap on loaded sessions that are truly idle (no prompt, tool, or gate). Bounds grok-side
+// MCP/tool memory when many chats are opened inside the idle window.
+const MAX_LOADED_IDLE_SESSIONS = parseMaxLoadedIdleSessions(process.env.MAX_LOADED_IDLE_SESSIONS);
 // Image-aware read_file lives on the CLI from grok 1.0.4, but only when
 // initialize does not advertise fs.readTextFile. Omit the key (do not send
 // false). Older, unparsed, or unverified CLIs keep delegated UTF-8 reads.
@@ -1052,25 +1301,48 @@ function acpFsCapabilities(versionText, { verified = false, override = process.e
   return { readTextFile: true, writeTextFile: true };
 }
 
-function probeGrokVersion(grokBin) {
-  let text = '';
-  let exitOk = false;
-  try {
-    const result = spawnSync(grokBin, ['--version'], {
-      encoding: 'utf8',
-      timeout: 5000,
-      input: '',
-    });
-    text = `${result?.stdout || ''}${result?.stderr || ''}`;
-    exitOk = Boolean(result) && !result.error && result.status === 0;
-  } catch {
-    text = '';
-    exitOk = false;
+// Async, non-blocking `--version` probe. Results are cached per binary path and
+// invalidated when the binary's size/mtime changes, so agent restarts never block
+// the event loop (previously a synchronous probe, up to 5s) while upgrades are still picked up.
+const grokVersionCache = new Map(); // grokBin -> { key, promise }
+
+async function grokBinaryKey(grokBin) {
+  const candidates = path.isAbsolute(grokBin) || grokBin.includes(path.sep)
+    ? [grokBin]
+    : String(process.env.PATH || '').split(path.delimiter).filter(Boolean).map((dir) => path.join(dir, grokBin));
+  for (const candidate of candidates) {
+    try {
+      const stat = await fsp.stat(candidate);
+      if (stat.isFile()) return `${candidate}:${stat.size}:${stat.mtimeMs}`;
+    } catch { /* try next PATH entry */ }
   }
-  const triple = parseGrokVersionTriple(text);
-  // Non-zero, timeout, missing binary, or no dotted triple stays unverified
-  // even if the banner text looks like a new enough grok.
-  return { text, triple, verified: exitOk && Boolean(triple) };
+  return null;
+}
+
+function runGrokVersionProbe(grokBin) {
+  return new Promise((resolve) => {
+    execFile(grokBin, ['--version'], { encoding: 'utf8', timeout: 5000 }, (error, stdout, stderr) => {
+      const text = `${stdout || ''}${stderr || ''}`;
+      const exitOk = !error;
+      const triple = parseGrokVersionTriple(text);
+      // Non-zero, timeout, missing binary, or no dotted triple stays unverified
+      // even if the banner text looks like a new enough grok.
+      resolve({ text, triple, verified: exitOk && Boolean(triple) });
+    });
+  });
+}
+
+async function probeGrokVersion(grokBin) {
+  const key = await grokBinaryKey(grokBin);
+  const cached = grokVersionCache.get(grokBin);
+  if (key && cached && cached.key === key) return cached.promise;
+  const promise = runGrokVersionProbe(grokBin);
+  if (key) grokVersionCache.set(grokBin, { key, promise });
+  else grokVersionCache.delete(grokBin);
+  const result = await promise;
+  // Never cache failures (missing binary, timeout) so a later start can recover.
+  if (!result.verified && grokVersionCache.get(grokBin)?.promise === promise) grokVersionCache.delete(grokBin);
+  return result;
 }
 class GrokBridge {
   constructor() {
@@ -1083,15 +1355,19 @@ class GrokBridge {
     this.modelsBySession = new Map();
     this.permissionModes = new Map();
     this.lastActivityAt = new Map();
+    this.inFlightTools = new Map(); // sessionId -> Set<toolCallId>
+    this.closingSessions = new Map(); // sessionId -> Promise of in-progress close
     this.sessionCloseUnsupported = false;
     this.ready = this.start();
   }
 
   start() {
     return new Promise((resolve, reject) => {
+      void (async () => {
       const grokBin = process.env.GROK_BIN || 'grok';
-      // Re-probed on every start, including the exit-handler restart below.
-      const probed = probeGrokVersion(grokBin);
+      // Probed on every start, including the exit-handler restart below (cached per
+      // unchanged binary). Awaited before spawn so capabilities are known at initialize.
+      const probed = await probeGrokVersion(grokBin);
       const fsCapabilities = acpFsCapabilities(probed.text, { verified: probed.verified });
       const readTextFileSent = fsCapabilities.readTextFile === true;
       console.log(
@@ -1120,9 +1396,26 @@ class GrokBridge {
         this.loadedSessions.clear();
         this.availableCommands.clear();
         this.modelsBySession.clear();
-        this.permissionModes.clear();
+        // Keep permissionModes: presets belong to the chat, not the agent process,
+        // and must survive an agent crash/restart instead of resetting to moderate.
         this.lastActivityAt.clear();
+        this.inFlightTools.clear();
+        this.closingSessions.clear();
+        // Gates belonged to the dead agent; drop them so reconnects never replay
+        // prompts whose request ids the restarted agent may reuse.
+        const deadGates = takeDeadAgentGates(this);
         this.sessionCloseUnsupported = false;
+        for (const gate of deadGates) {
+          const method = gate?.method || '';
+          if (method === 'session/request_permission') {
+            broadcast({ type: 'permission_resolved', requestId: gate.id, reason: 'agent_exit' });
+          } else if (method === '_x.ai/ask_user_question' || method === 'x.ai/ask_user_question') {
+            broadcast({ type: 'ask_user_resolved', requestId: gate.id, reason: 'agent_exit' });
+          } else if (method === '_x.ai/exit_plan_mode' || method === 'x.ai/exit_plan_mode') {
+            broadcast({ type: 'plan_approval_resolved', requestId: gate.id, reason: 'agent_exit' });
+          }
+        }
+        if (deadGates.length) broadcast({ type: 'gates_cleared', reason: 'agent_exit', count: deadGates.length });
         broadcast({ type: 'bridge_error', message: error.message });
         // Auto-restart after brief pause
         setTimeout(() => {
@@ -1148,6 +1441,7 @@ class GrokBridge {
         this.agentCapabilities = result?.agentCapabilities || {};
         resolve(result);
       }, reject);
+      })().catch(reject);
     });
   }
 
@@ -1211,7 +1505,16 @@ class GrokBridge {
     }
 
     if (method === '_x.ai/session/prompt_complete' || updateType === 'turn_completed') {
-      if (sessionId) this.activeSessions.delete(sessionId);
+      if (sessionId) {
+        this.activeSessions.delete(sessionId);
+        this.inFlightTools.delete(sessionId);
+      }
+    }
+
+    if (method === 'session/update' || method === '_x.ai/session/update') {
+      // Tool calls, chunks, and watcher/monitor output all count as activity.
+      if (sessionId) this.touchActivity(sessionId);
+      noteToolUpdate(this, sessionId, update);
     }
 
     if (method === 'session/update' && updateType === 'available_commands_update' && sessionId) {
@@ -1227,6 +1530,8 @@ class GrokBridge {
 
   async handleServerRequest(message) {
     const { method, params = {}, id } = message;
+    const gateSession = gateSessionId(message);
+    if (gateSession) this.touchActivity(gateSession);
 
     if (method === 'session/request_permission') {
       const sessionId = params.sessionId || params.toolCall?.sessionId;
@@ -1367,6 +1672,7 @@ class GrokBridge {
     const sessionId = result.sessionId;
     this.loadedSessions.add(sessionId);
     this.touchActivity(sessionId);
+    if (!this.permissionModes.has(sessionId)) this.permissionModes.set(sessionId, 'moderate');
     if (result.models) this.modelsBySession.set(sessionId, result.models);
     if (modelId) {
       try {
@@ -1376,15 +1682,22 @@ class GrokBridge {
       }
     }
     // Keep other loaded ACP sessions. Switch-close killed in-seat
-    // watchers/monitors. MCP lid is idle unload, logout, and shutdown.
+    // watchers/monitors. MCP lid is idle unload, the LRU idle cap, logout, and shutdown.
+    await this.enforceIdleSessionCap(sessionId);
     return result;
   }
 
+  /** Only a valid, explicit preset overwrites the stored one. */
   setPermissionMode(sessionId, mode) {
-    this.permissionModes.set(sessionId, normalizePermissionMode(mode));
+    return applyPermissionMode(this, sessionId, mode);
+  }
+
+  async awaitClosing(sessionId) {
+    await awaitSessionClose(this, sessionId);
   }
 
   async loadSession(sessionId, cwd) {
+    await this.awaitClosing(sessionId);
     const result = await this.request('session/load', {
       sessionId,
       cwd,
@@ -1393,12 +1706,23 @@ class GrokBridge {
     this.loadedSessions.add(sessionId);
     this.touchActivity(sessionId);
     if (result?.models) this.modelsBySession.set(sessionId, result.models);
+    await this.enforceIdleSessionCap(sessionId);
     return result;
   }
 
   async ensureLoaded(sessionId, cwd) {
+    await this.awaitClosing(sessionId);
     if (this.loadedSessions.has(sessionId)) return;
     await this.loadSession(sessionId, cwd);
+  }
+
+  async enforceIdleSessionCap(exceptId = null) {
+    const ids = lruIdleEvictionCandidates(this, { maxIdle: MAX_LOADED_IDLE_SESSIONS, exceptId });
+    const results = [];
+    for (const id of ids) {
+      results.push(await this.unloadSession(id, { reason: 'lru' }));
+    }
+    return results;
   }
 
   async unloadSession(sessionId, { reason = 'switch' } = {}) {
@@ -1443,6 +1767,7 @@ class GrokBridge {
   }
 
   async prompt(sessionId, promptBlocks, { cwd = null } = {}) {
+    await this.awaitClosing(sessionId);
     if (cwd) await this.ensureLoaded(sessionId, cwd);
     this.touchActivity(sessionId);
     this.activeSessions.set(sessionId, {
@@ -1484,6 +1809,7 @@ function startSessionIdleWatcher() {
 }
 
 startSessionIdleWatcher();
+startUploadPruner();
 
 function serveStatic(req, res, pathname) {
   const relative = pathname === '/' ? 'index.html' : pathname.slice(1);
@@ -1834,6 +2160,7 @@ async function api(req, res, pathname) {
     });
   }
 
+  // Retained for ops/API callers; the UI no longer calls this endpoint.
   const unloadMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/unload$/);
   if (unloadMatch && req.method === 'POST') {
     const sessionId = safeSessionId(decodeURIComponent(unloadMatch[1]));
@@ -1849,6 +2176,7 @@ async function api(req, res, pathname) {
     const summary = dir ? readSummary(dir) : null;
     const cwd = allowedWorkspace(body.cwd || summary?.cwd || WORKSPACE_ROOT);
     bridge.setPermissionMode(sessionId, body.permissionMode);
+    await bridge.awaitClosing(sessionId);
     const result = await bridge.loadSession(sessionId, cwd);
     return json(res, 200, {
       sessionId,
@@ -1890,6 +2218,7 @@ async function api(req, res, pathname) {
     const cwd = allowedWorkspace(body.cwd || summary?.cwd || WORKSPACE_ROOT);
 
     await bridge.ensureLoaded(sessionId, cwd);
+    bridge.setPermissionMode(sessionId, body.permissionMode);
     bridge.touchActivity(sessionId);
     if (body.modelId) {
       try { await bridge.setModel(sessionId, body.modelId); }
@@ -2106,6 +2435,9 @@ async function amtFetchTools() {
   return Array.isArray(data.tools) ? data.tools : [];
 }
 
+// Static assets the login page needs before authentication (login.html links these).
+const PRELOGIN_STATIC = new Set(['/login.html', '/app.css', '/app.js', '/viewport.js', '/favicon.svg']);
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host || `${HOST}:${PORT}`}`);
@@ -2113,8 +2445,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname.startsWith('/api/')) return await api(req, res, url.pathname);
     if (!authenticated(req)
       && url.pathname !== '/login.html'
-      && url.pathname !== '/app.css'
-      && url.pathname !== '/app.js') {
+      && !PRELOGIN_STATIC.has(url.pathname)) {
       res.writeHead(302, secureHeaders({ Location: '/login.html' }));
       return res.end();
     }

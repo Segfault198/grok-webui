@@ -139,7 +139,8 @@
               <select id="model" aria-label="Model">
                 <option value="">Default model</option>
               </select>
-              <select id="effort" aria-label="Reasoning effort">
+              <!-- Hidden: the Grok ACP bridge does not send an effort setting. -->
+              <select id="effort" aria-label="Reasoning effort" hidden>
                 <option value="">Default effort</option>
                 <option value="low">Low effort</option>
                 <option value="medium">Medium effort</option>
@@ -222,7 +223,8 @@
           <span>Default model</span>
           <select id="pref-default-model" aria-label="Default model preference"></select>
         </label>
-        <label class="prefs-field">
+        <!-- Hidden: the Grok ACP bridge does not send an effort setting. -->
+        <label class="prefs-field" hidden>
           <span>Default effort</span>
           <select id="pref-default-effort" aria-label="Default effort">
             <option value="">Default</option>
